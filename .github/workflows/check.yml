@@ -1,0 +1,14 @@
+# Checks that every NYNEX system still evaluates (catches typos and renamed
+# NixOS options) without building or downloading the whole system.
+name: Check flake
+on:
+  push:
+  pull_request:
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Evaluate the Pixelbook Go system
+        run: nix eval --raw .#nixosConfigurations.pixelbook-go.config.system.build.toplevel.drvPath

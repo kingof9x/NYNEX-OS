@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# nynex-baseline: record how an Omarchy machine is right now, and check that the
+# things NYNEX must keep working do work. The report is the starting point NYNEX
+# is compared against (first target: the GPD Pocket 4 on Omarchy 4.6.1).
+#
+# Read-only. Never uses sudo, never changes a file outside the report folder.
+# It does not copy file contents from ~/.config (those can hold tokens), only
+# their names and checksums, so two reports can be compared.
+#
+# Usage:  nynex-baseline [output-dir]      (default: ~/nynex-baseline)
+#         nynex-baseline --diff OLD NEW    (compare two reports)
+set -uo pipefail
+
+if [[ ${1:-} == --diff ]]; then
+  [[ $# -eq 3 ]] || { echo "usage: nynex-baseline --diff OLD_REPORT NEW_REPORT" >&2; exit 2; }
+  diff -ru --exclude=summary.md "$2" "$3"
+  exit $?
+fi
+
+host=$(hostnamectl hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)
+out="${1:-$HOME/nynex-baseline}/$(date +%Y-%m-%d_%H%M)-$host"
+mkdir -p "$out"
+cd "$out" || exit 1
+
+have() { command -v "$1" >/dev/null 2>&1; }
+# lines FILE: number of non-empty lines (0 if the file is missing)
+lines() { local n; n=$(grep -c . "$1" 2>/dev/null); echo "${n:-0}"; }
+# save FILE CMD...: run a command, keep its output (and errors) in FILE
+save() { local f=$1; shift; { "$@"; } >"$f" 2>&1 || true; }
+
+pass=0 fail=0 warn=0 # warn counts WARN and INFO
+: >checks.tsv
+# check STATUS NAME DETAIL
+check() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>checks.tsv
+  case $1 in PASS) pass=$((pass+1));; FAIL) fail=$((fail+1));; *) warn=$((warn+1));; esac
+  printf '%-4s  %-34s %s\n' "$1" "$2" "$3"
+}
+
+echo "Writing report to $out"
+echo
+
+# ------------------------------------------------------------ System facts
+{
+  echo "date: $(date -Is)"
+  echo "host: $host"
+  have omarchy-version && echo "omarchy: $(omarchy-version 2>/dev/null)"
+  have omarchy-version-branch && echo "omarchy-branch: $(omarchy-version-branch 2>/dev/null)"
+  [[ -d ~/.local/share/omarchy/.git ]] && echo "omarchy-git: $(git -C ~/.local/share/omarchy describe --tags --always 2>/dev/null)"
+  echo "kernel: $(uname -r)"
+  grep -E '^(ID|NAME|VERSION_ID|BUILD_ID)=' /etc/os-release
+  echo "cmdline: $(cat /proc/cmdline)"
+  echo "product: $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+  echo "bios: $(cat /sys/class/dmi/id/bios_version 2>/dev/null)"
+  echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+  echo "mem_sleep: $(cat /sys/power/mem_sleep 2>/dev/null)"
+} >system.txt
+cat system.txt
+echo
+
+# ---------------------------------------------------------------- Packages
+if have pacman; then
+  save packages-explicit.txt pacman -Qqe
+  save packages-foreign.txt pacman -Qqm   # AUR and hand-installed
+  save packages-all-versions.txt pacman -Q
+fi
+save cmdline.d.txt sh -c 'for f in /etc/cmdline.d/*.conf; do echo "== $f"; cat "$f"; done'
+save mkinitcpio.d.txt sh -c 'for f in /etc/mkinitcpio.conf.d/*.conf; do echo "== $f"; cat "$f"; done'
+save boot-entries.txt sh -c 'bootctl status 2>/dev/null; bootctl list 2>/dev/null'
+
+# ---------------------------------------------------------------- Services
+save services-system-enabled.txt systemctl list-unit-files --state=enabled --no-pager --no-legend
+save services-user-enabled.txt systemctl --user list-unit-files --state=enabled --no-pager --no-legend
+save services-system-failed.txt systemctl list-units --failed --no-pager --no-legend
+save services-user-failed.txt systemctl --user list-units --failed --no-pager --no-legend
+save timers.txt systemctl list-timers --all --no-pager --no-legend
+
+# ----------------------------------------------------------------- Desktop
+if have hyprctl; then
+  save hyprland-version.txt hyprctl version
+  save hyprland-monitors.txt hyprctl monitors
+  save hyprland-configerrors.txt hyprctl configerrors
+  save hyprland-devices.txt hyprctl devices
+fi
+have omarchy && save omarchy-plugins.txt omarchy plugin list
+have omarchy && save omarchy-theme.txt sh -c 'omarchy theme current 2>/dev/null || readlink ~/.config/omarchy/current/theme'
+
+# Names and checksums of the user's config files (no contents)
+save config-files.sha256 sh -c '
+  cd ~ && find .config/hypr .config/omarchy .config/quickshell .config/wireplumber \
+    .config/systemd/user .local/bin .local/share/applications .agents/bin \
+    -type f -size -2M 2>/dev/null | LC_ALL=C sort | xargs -r -d "\n" sha256sum'
+save local-bin-links.txt sh -c 'cd ~/.local/bin 2>/dev/null && find . -maxdepth 1 -type l -printf "%p -> %l\n" | LC_ALL=C sort'
+
+# ------------------------------------------------------------------- Checks
+echo "Checks"
+echo "------"
+
+# Boot and display
+v=$(omarchy-version 2>/dev/null)
+[[ -n $v ]] && check PASS "Omarchy version" "$v" || check WARN "Omarchy version" "omarchy-version not found"
+
+errs=$(lines hyprland-configerrors.txt)
+if have hyprctl; then
+  [[ $errs -eq 0 ]] && check PASS "Hyprland config errors" "none" || check FAIL "Hyprland config errors" "$errs lines, see hyprland-configerrors.txt"
+  mon=$(hyprctl monitors -j 2>/dev/null | grep -oE '"(name|transform)": ?("[^"]*"|[0-9]+)' | tr '\n' ' ')
+  check INFO "Monitors" "$mon"
+else
+  check WARN "Hyprland" "hyprctl not found (run this inside the Hyprland session)"
+fi
+
+if grep -q 'panel_orientation' /proc/cmdline; then
+  check PASS "Boot screen rotation (GPD)" "panel_orientation on cmdline"
+elif grep -qi 'gpd' /sys/class/dmi/id/sys_vendor 2>/dev/null; then
+  check FAIL "Boot screen rotation (GPD)" "panel_orientation missing from cmdline"
+fi
+
+sf=$(lines services-system-failed.txt)
+uf=$(lines services-user-failed.txt)
+[[ $sf -eq 0 ]] && check PASS "Failed system services" "none" || check FAIL "Failed system services" "$(awk '{print $1}' services-system-failed.txt | tr '\n' ' ')"
+[[ $uf -eq 0 ]] && check PASS "Failed user services" "none" || check FAIL "Failed user services" "$(awk '{print $1}' services-user-failed.txt | tr '\n' ' ')"
+
+# Services NYNEX relies on (absent ones are only noted)
+for s in greetd power-profiles-daemon bluetooth iwd fprintd gpd-fan-boost gpd-touchpad-scroll gpd-pinch-zoom winplugd nynex-shutdown-logo; do
+  st=$(systemctl is-active "$s" 2>/dev/null); en=$(systemctl is-enabled "$s" 2>/dev/null)
+  case $st in
+    active) check PASS "service $s" "active ($en)";;
+    *) if [[ $en == not-found || -z $en ]]; then check INFO "service $s" "not installed"
+       elif [[ $en == static || $en == indirect ]]; then check INFO "service $s" "$st ($en, started on demand)"
+       else check FAIL "service $s" "$st ($en)"; fi;;
+  esac
+done
+
+# Audio
+if have wpctl; then
+  sinks=$(wpctl status 2>/dev/null | sed -n '/Sinks:/,/Sources:/p' | grep -cE '[0-9]+\.')
+  [[ $sinks -gt 0 ]] && check PASS "Audio outputs" "$sinks" || check FAIL "Audio outputs" "none found"
+  save audio-status.txt wpctl status
+fi
+
+# Network
+if have iwctl; then
+  save wifi.txt iwctl station list
+fi
+have ip && ip -o link show | grep -qE 'state UP' && check PASS "Network link" "up" || check FAIL "Network link" "no interface up"
+if have curl; then
+  curl -fsS -m 5 -o /dev/null https://archlinux.org && check PASS "Internet" "reachable" || check WARN "Internet" "not reachable"
+fi
+
+# Bluetooth
+if have bluetoothctl; then
+  bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && check PASS "Bluetooth" "powered" || check WARN "Bluetooth" "off or no adapter"
+fi
+
+# Battery
+bat=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -1)
+[[ -n $bat ]] && check PASS "Battery" "$(cat "$bat/capacity")% $(cat "$bat/status")" || check WARN "Battery" "not found"
+
+# Input devices (touchscreen, touchpad, fingerprint)
+save input-devices.txt cat /proc/bus/input/devices
+grep -qiE 'touchscreen|goodix|elan.*touch|wacom|N: Name=".*Touch' /proc/bus/input/devices && check PASS "Touchscreen" "found" || check WARN "Touchscreen" "not found by name, see input-devices.txt"
+grep -qiE 'touchpad' /proc/bus/input/devices && check PASS "Touchpad" "found" || check WARN "Touchpad" "not found by name"
+if have lsusb; then
+  save usb.txt lsusb
+  lsusb | grep -qiE 'focaltech|2808:' && check PASS "Fingerprint reader" "on USB" || check INFO "Fingerprint reader" "no FocalTech device"
+fi
+
+# Fan (GPD)
+fan=$(grep -l . /sys/class/hwmon/hwmon*/fan1_input 2>/dev/null | head -1)
+[[ -n $fan ]] && check PASS "Fan sensor" "$(cat "$fan") RPM" || check INFO "Fan sensor" "none (fanless or no driver)"
+
+# Suspend
+grep -q '\[deep\]' /sys/power/mem_sleep 2>/dev/null && check INFO "Suspend mode" "deep (S3)" || check INFO "Suspend mode" "$(cat /sys/power/mem_sleep 2>/dev/null)"
+grep -q 'resume=' /proc/cmdline && check PASS "Hibernation" "resume= on cmdline" || check WARN "Hibernation" "no resume= on cmdline"
+
+# Kernel errors this boot (the journal may need the wheel/systemd-journal group)
+journalctl -b -k -p err --no-pager -q >kernel-errors.txt 2>/dev/null; kerr=$(lines kernel-errors.txt)
+check INFO "Kernel errors this boot" "$kerr lines, see kernel-errors.txt"
+
+# Tools NYNEX ships
+for t in tasks undo-task redo-task snapshot-note hdmi-capture flea; do
+  have "$t" && check PASS "tool $t" "$(command -v "$t")" || check INFO "tool $t" "not on PATH"
+done
+
+# ------------------------------------------------------------------ Summary
+{
+  echo "# NYNEX baseline: $host, $(date +%Y-%m-%d)"
+  echo
+  echo "PASS $pass · FAIL $fail · WARN/INFO $warn"
+  echo
+  echo '```'
+  cat system.txt
+  echo '```'
+  echo
+  echo "| Result | Check | Detail |"
+  echo "|---|---|---|"
+  sed 's/|/\\|/g; s/\t/ | /g; s/^/| /; s/$/ |/' checks.tsv
+  echo
+  echo "Manual checks still to do: see docs/gpd-baseline.md in NYNEX-OS."
+} >summary.md
+
+echo
+echo "Done: $pass pass, $fail fail, $warn other. Summary: $out/summary.md"
